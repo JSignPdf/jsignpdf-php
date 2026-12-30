@@ -114,7 +114,7 @@ class CommandLineOptionsTest extends TestCase
     private function render(array $option, string $key): string
     {
         try {
-            $params = JSignParam::instance()->setJSignParameters([$key => '-value']);
+            $params = JSignParam::instance()->setJSignParameters([$key => $this->valueFor($option)]);
         } catch (InvalidArgumentException) {
             return 'rejected';
         }
@@ -136,8 +136,16 @@ class CommandLineOptionsTest extends TestCase
             return 'password ' . $option['short'];
         }
         if ($option['long'] === null) {
-            return escapeshellarg((string) $option['short']) . ' ' . escapeshellarg('-value');
+            return escapeshellarg((string) $option['short']) . ' ' . escapeshellarg($this->valueFor($option));
         }
-        return escapeshellarg($option['long'] . '=-value');
+        return escapeshellarg($option['long'] . '=' . $this->valueFor($option));
+    }
+
+    /**
+     * @param array{short: ?string, long: ?string, takesValue: bool} $option
+     */
+    private function valueFor(array $option): string
+    {
+        return $option['short'] === '-ha' ? 'SHA512' : '-value';
     }
 }

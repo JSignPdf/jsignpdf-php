@@ -1060,4 +1060,95 @@ class JSignPDFTest extends TestCase
             $this->withFakeRuntime()
         );
     }
+
+    public function testTimestampNeedsNoCertificateAndSendsTheTsaPasswordThroughStdin(): void
+    {
+        global $mockExec, $mockProcCommand, $mockProcStdinFile;
+        $mockExec = ['Finished'];
+
+        $params = $this->withFakeRuntime();
+        $params->setCertificate('')->setPassword('');
+        $params->setJSignParameters(['-ts' => 'https://tsa.example', '-ta' => 'PASSWORD', '-tsu' => 'jhon', '-tsp' => 'tsa secret']);
+        $params->setPathPdfSigned('vfs://download/temp');
+        file_put_contents($params->getTempPdfSignedPath(), 'timestamped file content');
+
+        $content = $this->service->timestamp($params);
+
+        $this->assertSame('timestamped file content', $content);
+        $this->assertStringContainsString('--timestamp-only', $mockProcCommand);
+        $this->assertStringNotContainsString('-ksf', $mockProcCommand);
+        $this->assertStringNotContainsString('tsa secret', $mockProcCommand);
+        $this->assertSame('tsa secret' . PHP_EOL, file_get_contents($mockProcStdinFile));
+        $this->assertFileDoesNotExist($params->getTempPdfPath());
+    }
+
+    public function testTimestampReportsTheFailureOfJSignPdfAndDeletesTheTemporaryPdf(): void
+    {
+        global $mockExec, $mockProcExitCode;
+        $mockExec = ['TSA not reachable'];
+        $mockProcExitCode = 3;
+        $params = $this->withFakeRuntime();
+
+        try {
+            $this->service->timestamp($params);
+            $this->fail('An exception was expected.');
+        } catch (Exception $exception) {
+            $this->assertStringContainsString('TSA not reachable', $exception->getMessage());
+        }
+
+        $this->assertFileDoesNotExist($params->getTempPdfPath());
+    }
+
+    public function testSignWithAKeystoreProviderNeedsNoCertificateAndSendsThePinThroughStdin(): void
+    {
+        global $mockExec, $mockProcCommand, $mockProcStdinFile;
+        $mockExec = ['Finished'];
+
+        $params = $this->withFakeRuntime();
+        $params->setCertificate('')->setPassword('token pin')->setKeystoreProvider("my 'token'");
+        $params->setJSignParameters(['-kst' => 'PKCS11']);
+        $params->setPathPdfSigned('vfs://download/temp');
+        file_put_contents($params->getTempPdfSignedPath(), 'signed file content');
+
+        $this->assertSame('signed file content', $this->service->sign($params));
+
+        $this->assertStringContainsString(escapeshellarg("--keystore-provider=my 'token'"), $mockProcCommand);
+        $this->assertStringNotContainsString('-ksf', $mockProcCommand);
+        $this->assertStringNotContainsString('token pin', $mockProcCommand);
+        $this->assertSame('token pin' . PHP_EOL, file_get_contents($mockProcStdinFile));
+    }
+
+    public function testGetKeystoreProvidersParsesTheProfilesAndIgnoresOtherLines(): void
+    {
+        global $mockExec;
+        $mockExec = [
+            'message printed by the driver',
+            'none - none (PKCS11): FAILED - The PKCS#11 library does not exist: /none.so',
+            'soft - OpenSC (generic) - token (PKCS11, JSIGNPKCS11): OK',
+            'bad - bad (-): INVALID - Missing library',
+        ];
+
+        [$none, $soft, $bad] = $this->service->getKeystoreProviders($this->withFakeRuntime());
+
+        $this->assertSame('none', $none->getId());
+        $this->assertFalse($none->isAvailable());
+        $this->assertSame('The PKCS#11 library does not exist: /none.so', $none->getMessage());
+        $this->assertSame('OpenSC (generic) - token', $soft->getLabel());
+        $this->assertSame(['PKCS11', 'JSIGNPKCS11'], $soft->getKeystoreTypes());
+        $this->assertTrue($soft->isAvailable());
+        $this->assertNull($soft->getMessage());
+        $this->assertSame('INVALID', $bad->getState());
+        $this->assertSame([], $bad->getKeystoreTypes());
+    }
+
+    public function testGetKeystoreProvidersReportsTheFailureOfJSignPdf(): void
+    {
+        global $mockExec, $mockProcExitCode;
+        $mockExec = ['Unrecognized option: --list-keystore-providers'];
+        $mockProcExitCode = 1;
+
+        $this->expectException(Exception::class);
+
+        $this->service->getKeystoreProviders($this->withFakeRuntime());
+    }
 }

@@ -28,27 +28,9 @@ class JSignService
         try {
             $this->validation($params);
 
-            $commandSign = $this->commandSign($params);
             $passwords = array_merge([$params->getPassword()], array_values($params->getPasswords()));
-            [$output, $exitCode] = $this->run($commandSign, $params, $passwords);
 
-            $out = json_encode($output);
-            if ($out === false) {
-                throw new Exception('Error to sign PDF.');
-            }
-            $this->throwIf($exitCode !== 0, "Error to sign PDF. $out");
-
-            $fileSigned = $this->fileService->contentFile(
-                $params->getTempPdfSignedPath(),
-                $params->isOutputTypeBase64()
-            );
-
-            $this->fileService->deleteTempFiles(
-                $params->getTempPath(),
-                $params->getTempName()
-            );
-
-            return $fileSigned;
+            return $this->runAndReadOutputFile($this->commandSign($params), $params, $passwords, 'Error to sign PDF.');
         } catch (Throwable $e) {
             if ($params->getTempPath()) {
                 $this->fileService->deleteTempFiles($params->getTempPath(), $params->getTempName());
@@ -56,6 +38,50 @@ class JSignService
 
             throw new Exception($e->getMessage());
         }
+    }
+
+    public function timestamp(JSignParam $params): string
+    {
+        $this->validatePdfInput($params);
+
+        try {
+            return $this->runAndReadOutputFile(
+                $this->commandTimestamp($params),
+                $params,
+                array_values($params->getPasswords()),
+                'Error to timestamp PDF.'
+            );
+        } catch (Throwable $e) {
+            $this->fileService->deleteTempFiles($params->getTempPath(), $params->getTempName());
+
+            throw new Exception($e->getMessage());
+        }
+    }
+
+    /**
+     * @param list<string> $passwords
+     */
+    private function runAndReadOutputFile(string $command, JSignParam $params, array $passwords, string $error): string
+    {
+        [$output, $exitCode] = $this->run($command, $params, $passwords);
+
+        $out = json_encode($output);
+        if ($out === false) {
+            throw new Exception($error);
+        }
+        $this->throwIf($exitCode !== 0, "$error $out");
+
+        $content = $this->fileService->contentFile(
+            $params->getTempPdfSignedPath(),
+            $params->isOutputTypeBase64()
+        );
+
+        $this->fileService->deleteTempFiles(
+            $params->getTempPath(),
+            $params->getTempName()
+        );
+
+        return $content;
     }
 
     /**
@@ -96,7 +122,7 @@ class JSignService
      */
     public function getSignatureFields(JSignParam $params): array
     {
-        $this->validateSignatureFieldInspection($params);
+        $this->validatePdfInput($params);
 
         $pdf = $this->fileService->storeFile(
             $params->getTempPath(),
@@ -124,7 +150,34 @@ class JSignService
         }
     }
 
-    private function validateSignatureFieldInspection(JSignParam $params): void
+    /**
+     * @return list<KeystoreProvider>
+     */
+    public function getKeystoreProviders(JSignParam $params): array
+    {
+        $command = implode(' ', [
+            escapeshellarg($this->javaCommand($params)),
+            '-Duser.language=en',
+            ...$this->javaOptions($params),
+            $this->jSignPdfInvocation($params),
+            '--quiet --list-keystore-providers 2>&1',
+        ]);
+        [$output, $exitCode] = $this->run($command, $params);
+        $this->throwIf($exitCode !== 0, 'Error to list the keystore providers. ' . implode(PHP_EOL, $output));
+
+        $providers = [];
+        foreach ($output as $line) {
+            // The driver of a token may print its own messages among the profiles.
+            if (preg_match('/^(\S+) - (.+) \(([^()]*)\): (OK|FAILED|INVALID|NOT_LOADED)(?: - (.*))?$/u', $line, $match) !== 1) {
+                continue;
+            }
+            $types = $match[3] === '-' ? [] : explode(', ', $match[3]);
+            $providers[] = new KeystoreProvider($match[1], $match[2], $types, $match[4], $match[5] ?? null);
+        }
+        return $providers;
+    }
+
+    private function validatePdfInput(JSignParam $params): void
     {
         $this->throwIf(
             empty($params->getTempPath()) || !is_writable($params->getTempPath()),
@@ -245,10 +298,12 @@ class JSignService
     {
         $this->throwIf(empty($params->getTempPath()) || !is_writable($params->getTempPath()), 'Temp Path is invalid or has not permission to writable.');
         $this->throwIf(empty($params->getPdf()), 'PDF is Empty or Invalid.');
-        $this->throwIf(empty($params->getCertificate()), 'Certificate is Empty or Invalid.');
-        $this->throwIf(empty($params->getPassword()), 'Certificate Password is Empty.');
-        $this->throwIf(!$this->isPasswordCertificateValid($params), 'Certificate Password Invalid.');
-        $this->throwIf($this->isExpiredCertificate($params), 'Certificate expired.');
+        if ($params->getKeystoreProvider() === null) {
+            $this->throwIf(empty($params->getCertificate()), 'Certificate is Empty or Invalid.');
+            $this->throwIf(empty($params->getPassword()), 'Certificate Password is Empty.');
+            $this->throwIf(!$this->isPasswordCertificateValid($params), 'Certificate Password Invalid.');
+            $this->throwIf($this->isExpiredCertificate($params), 'Certificate expired.');
+        }
         if ($params->isUseJavaInstalled()) {
             $javaVersion    = exec("java -version 2>&1");
             if ($javaVersion === false) {
@@ -259,47 +314,64 @@ class JSignService
         }
     }
 
+    private function commandSign(JSignParam $params): string
+    {
+        $options = [];
+        if ($params->getKeystoreProvider() !== null) {
+            $options[] = escapeshellarg('--keystore-provider=' . $params->getKeystoreProvider());
+        } else {
+            $options[] = '-ksf ' . escapeshellarg($this->fileService->storeFile(
+                $params->getTempPath(),
+                $params->getTempName('.pfx'),
+                $params->getCertificate()
+            ));
+        }
+        $options[] = '--enable-stdin-passwords -ksp -';
+        if ($params->getSignatureField() !== null) {
+            $options[] = escapeshellarg('--sig-field=' . $params->getSignatureField());
+        }
+
+        return $this->commandWithOutputFile($params, $options);
+    }
+
     /**
-     * @psalm-return list{mixed, mixed}
+     * Only the DSS engine of JSignPdf appends document timestamps. JSignPdf
+     * names the output after another suffix here, so the one of the signed file
+     * is set.
      */
-    private function storeTempFiles(JSignParam $params): array
+    private function commandTimestamp(JSignParam $params): string
+    {
+        return $this->commandWithOutputFile(
+            $params,
+            ['--timestamp-only --engine=dss --out-suffix=_signed --enable-stdin-passwords']
+        );
+    }
+
+    /**
+     * @param list<string> $options already escaped
+     */
+    private function commandWithOutputFile(JSignParam $params, array $options): string
     {
         $pdf = $this->fileService->storeFile(
             $params->getTempPath(),
             $params->getTempName('.pdf'),
             $params->getPdf()
         );
-
-        $certificate = $this->fileService->storeFile(
-            $params->getTempPath(),
-            $params->getTempName('.pfx'),
-            $params->getCertificate()
-        );
-
-        return [$pdf, $certificate];
-    }
-
-    private function commandSign(JSignParam $params): string
-    {
-        list($pdf, $certificate) = $this->storeTempFiles($params);
-        $java          = escapeshellarg($this->javaCommand($params));
-        $jSignPdf      = $this->jSignPdfInvocation($params);
-        $pdf           = escapeshellarg($pdf);
-        $certificate   = escapeshellarg($certificate);
-        $outDirectory  = escapeshellarg('--out-directory=' . $params->getPathPdfSigned());
-        $javaOptions   = implode(' ', array_merge(['-Duser.language=en'], $this->javaOptions($params)));
-
-        $passwords = '';
-        $signatureField = '';
-        if ($params->getSignatureField() !== null) {
-            $signatureField = escapeshellarg('--sig-field=' . $params->getSignatureField()) . ' ';
-        }
-
         foreach (array_keys($params->getPasswords()) as $option) {
-            $passwords .= "$option - ";
+            $options[] = "$option -";
         }
 
-        return "$java $javaOptions $jSignPdf $pdf -ksf $certificate --enable-stdin-passwords -ksp - {$passwords}{$signatureField}{$params->getJSignParameters()} $outDirectory 2>&1";
+        return implode(' ', [
+            escapeshellarg($this->javaCommand($params)),
+            '-Duser.language=en',
+            ...$this->javaOptions($params),
+            $this->jSignPdfInvocation($params),
+            escapeshellarg($pdf),
+            ...$options,
+            $params->getJSignParameters(),
+            escapeshellarg('--out-directory=' . $params->getPathPdfSigned()),
+            '2>&1',
+        ]);
     }
 
     /**

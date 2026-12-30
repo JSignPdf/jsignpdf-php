@@ -100,6 +100,15 @@ reading the current ones first:
 $param->addJSignParameters(['-ha' => 'SHA512']);
 ```
 
+An option that can be repeated is written as one item per value:
+
+```php
+$param->addJSignParameters([
+    '--option=buffering.mode=temp',
+    '--option=buffering.tempDir=/path/to/temp',
+]);
+```
+
 ## Existing signature fields
 
 JSignPdf 3.2 can inspect existing signature fields in a PDF. Only the PDF is
@@ -137,6 +146,23 @@ The value passed to `setSignatureField()` is passed directly to JSignPdf.
 Names containing spaces or Unicode characters are supported. JSignPdf also
 supports its own field selectors such as `auto` and `#1`; when a field has one
 of those literal names, JSignPdf gives the field name precedence.
+
+## Document timestamp
+
+A document timestamp proves that a PDF existed at a point in time. It can be
+added to any PDF, signed or not, without a certificate:
+
+```php
+$param = JSignParam::instance();
+$param->setPdf(file_get_contents('/path/to/file/document.pdf'));
+$param->addJSignParameters(['-ts' => 'https://freetsa.org/tsr']);
+
+$fileTimestamped = JSignPDF::instance($param)->timestamp();
+```
+
+## Tokens, smart cards and HSMs
+
+See [docs/pkcs11.md](docs/pkcs11.md).
 
 ## Passwords
 
@@ -183,21 +209,11 @@ through stdin, and 2.x has no option to read it from there. Pointing
 `setJSignPdfDownloadUrl()` or `setJSignPdfPath()` at a 2.x release stops
 working.
 
-Two changes of JSignPdf 3.1 are worth knowing about:
-
-- the default hash algorithm is now SHA-256, which requires at least a PDF-1.6;
-- the CLI appends the signature by default, and the append mode cannot upgrade
-  the PDF version.
-
-Together they make signing a PDF older than 1.6 fail with the default
-parameters. To sign such a file, either turn off the append mode with
-`--overwrite` or pick an algorithm the PDF version supports:
-
-```php
-$param->setJSignParameters(['-kst' => 'PKCS12', '--overwrite']);
-```
-
-The `-a` flag is kept by JSignPdf 3.1 as a no-op.
+The signature is appended to the PDF by default, so the original bytes and the
+signatures already there are kept. The default hash algorithm is SHA-256, also
+for a PDF older than 1.6. Choose another one with `-ha`: `SHA1`, `SHA256`,
+`SHA384`, `SHA512` or `RIPEMD160`. Any other name is refused, because JSignPdf
+would sign with its default algorithm instead.
 
 ## Docker Environment
 

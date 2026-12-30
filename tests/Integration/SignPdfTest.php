@@ -212,6 +212,135 @@ class SignPdfTest extends TestCase
         $this->assertStringContainsString('/Location(-kst)', $signed);
     }
 
+    #[DataProvider('providerHashAlgorithms')]
+    public function testSignsAnOldPdfWithTheChosenHashAlgorithmAndAValidSignature(array $parameters, string $digest): void
+    {
+        $pdf = file_get_contents(__DIR__ . '/../resources/pdf-test.pdf');
+        $this->assertStringStartsWith('%PDF-1.4', $pdf);
+        $params = $this->params();
+        $params->addJSignParameters($parameters);
+
+        $signed = JSignPDF::instance($params)->sign();
+
+        $this->assertStringStartsWith($pdf, $signed, 'The original bytes have to be kept.');
+        $this->assertSame([$digest], $this->digestsOfTheValidSignatures($signed));
+    }
+
+    public static function providerHashAlgorithms(): array
+    {
+        return [
+            'default' => [[], 'sha256'],
+            'SHA-1' => [['-ha' => 'SHA1'], 'sha1'],
+            'SHA-256' => [['-ha' => 'SHA256'], 'sha256'],
+            'SHA-384' => [['-ha' => 'SHA384'], 'sha384'],
+            'SHA-512' => [['-ha' => 'SHA512'], 'sha512'],
+            'visible' => [['-ha' => 'SHA512', '-V', '-llx' => '10', '-lly' => '10', '-urx' => '200', '-ury' => '80'], 'sha512'],
+        ];
+    }
+
+    public function testASecondSignatureOnAnOldPdfKeepsTheFirstOneValid(): void
+    {
+        $first = JSignPDF::instance($this->params()->addJSignParameters(['-cl' => 'CERTIFIED_FORM_FILLING']))->sign();
+
+        $second = JSignPDF::instance($this->params()->setPdf($first)->addJSignParameters(['-ha' => 'SHA512']))->sign();
+
+        $this->assertStringStartsWith($first, $second);
+        $this->assertSame(['sha256', 'sha512'], $this->digestsOfTheValidSignatures($second));
+    }
+
+    /**
+     * Checks every signature with OpenSSL instead of trusting JSignPdf.
+     *
+     * @return list<string> the digest algorithm of each signature
+     */
+    private function digestsOfTheValidSignatures(string $pdf): array
+    {
+        preg_match_all('/\/ByteRange\s*\[\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s*\]/', $pdf, $ranges, PREG_SET_ORDER);
+        $digests = [];
+        $base = sys_get_temp_dir() . '/jsignpdf-verify-' . bin2hex(random_bytes(8));
+        foreach ($ranges as [, $start, $length, $secondStart, $secondLength]) {
+            $signature = hex2bin(trim(substr($pdf, $start + $length, $secondStart - $start - $length), '<>'));
+            // The signature is padded with zeros: the DER header has its real size.
+            $size = unpack('n', $signature, 2)[1] + 4;
+            file_put_contents("$base.der", substr($signature, 0, $size));
+            file_put_contents("$base.bin", substr($pdf, $start, $length) . substr($pdf, $secondStart, $secondLength));
+            $output = [];
+            exec(
+                "openssl cms -verify -inform DER -binary -noverify -in $base.der -content $base.bin -out /dev/null 2>&1"
+                . " && openssl cms -cmsout -print -inform DER -in $base.der",
+                $output,
+                $exitCode
+            );
+            unlink("$base.der");
+            unlink("$base.bin");
+            $output = implode(PHP_EOL, $output);
+            $this->assertSame(0, $exitCode, $output);
+            $this->assertSame(1, preg_match('/digestAlgorithms:\s+algorithm: (\w+)/', $output, $match), $output);
+            $digests[] = $match[1];
+        }
+        return $digests;
+    }
+
+    public function testAcceptsARepeatedOptionWrittenInOneItem(): void
+    {
+        $params = $this->params();
+        $params->addJSignParameters(['--option=buffering.mode=temp', '--option=buffering.tempDir=' . sys_get_temp_dir()]);
+
+        $signed = JSignPDF::instance($params)->sign();
+
+        $this->assertSame(['sha256'], $this->digestsOfTheValidSignatures($signed));
+    }
+
+    public function testSignWithTheKeyOfAToken(): void
+    {
+        $library = '/usr/lib/softhsm/libsofthsm2.so';
+        if (!is_file($library) || shell_exec('command -v softhsm2-util pkcs11-tool') === null) {
+            $this->markTestSkipped('SoftHSM and OpenSC are not installed.');
+        }
+        $directory = sys_get_temp_dir() . '/jsignpdf-token-' . bin2hex(random_bytes(8));
+        mkdir("$directory/tokens", 0700, true);
+        mkdir("$directory/config/pkcs11", 0700, true);
+        file_put_contents("$directory/softhsm.conf", "directories.tokendir = $directory/tokens\n");
+        file_put_contents(
+            "$directory/config/pkcs11/soft.cfg",
+            "#jsignpdf:label=Soft HSM\nname=soft\nlibrary=$library\nslotListIndex=0\n"
+        );
+
+        try {
+            exec(
+                "export SOFTHSM2_CONF=$directory/softhsm.conf; cd $directory"
+                . ' && openssl req -x509 -newkey rsa:2048 -nodes -keyout key.pem -out cert.pem -subj /CN=Token -days 1 2>&1'
+                . ' && openssl x509 -in cert.pem -outform DER -out cert.der 2>&1'
+                . ' && softhsm2-util --init-token --free --label test --pin 1234 --so-pin 1234 2>&1'
+                . ' && softhsm2-util --import key.pem --token test --label key --id 01 --pin 1234 2>&1'
+                . " && pkcs11-tool --module $library --login --pin 1234 --write-object cert.der --type cert --id 01 2>&1",
+                $output,
+                $exitCode
+            );
+            $this->assertSame(0, $exitCode, implode(PHP_EOL, $output));
+
+            $params = JSignParam::instance()
+                ->setPdf(file_get_contents(__DIR__ . '/../resources/pdf-test.pdf'))
+                ->setPassword('1234')
+                ->setKeystoreProvider('soft')
+                ->setJSignParameters(['-kst' => 'PKCS11'])
+                ->setEnvironmentVariables([
+                    'SOFTHSM2_CONF' => "$directory/softhsm.conf",
+                    'JSIGNPDF_CONFIG_DIR' => "$directory/config",
+                ]);
+            $jSignPdf = JSignPDF::instance($params);
+
+            $providers = $jSignPdf->getKeystoreProviders();
+            $this->assertCount(1, $providers);
+            $this->assertSame('soft', $providers[0]->getId());
+            $this->assertSame('Soft HSM', $providers[0]->getLabel());
+            $this->assertTrue($providers[0]->isAvailable());
+            $this->assertSame(['sha256'], $this->digestsOfTheValidSignatures($jSignPdf->sign()));
+        } finally {
+            exec('rm -rf ' . escapeshellarg($directory));
+        }
+    }
+
     #[DataProvider('providerParametersRejectedByJSignPdf')]
     public function testSigningWithParametersRejectedByJSignPdfFailsWithItsMessage(
         array $parameters,
