@@ -86,6 +86,9 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Set up a software token
+        run: sudo apt-get update && sudo apt-get install -y softhsm2 opensc
+
       - name: Set up dependencies
         run: composer i
 
